@@ -9,12 +9,13 @@ Automatic per-room climate control for Home Assistant, in a single Lovelace card
 
 Point the card at any `climate` entity. If the room has not been set up yet, the card shows a **Set up this room** button that creates everything it needs:
 
-- 9 helpers (`input_boolean`, `input_number`, `input_datetime`, `input_select`) named `<room>_hvac_*`
+- 10 helpers (`input_boolean`, `input_number`, `input_datetime`, `input_select`, `timer`) named `<room>_hvac_*`
 - 1 automation (`room_hvac_<room>`) that does the thermostat control
 
 After setup the card becomes the control panel for that room:
 
 - Mode buttons (Off / Heat / Cool / Fan)
+- **Timer** (shown while the A/C is on): 15m, 30m, 1h, 2h, 3h or 5h. While it runs, Auto control leaves the A/C alone, so you can set it by hand. When it ends (or you press **Cancel**), Auto control takes over again: it heats or cools if the room is out of range, otherwise it switches the A/C off. With Auto control off, the A/C switches off when the timer ends.
 - **Auto control** switch – when off, the rest of the card is hidden
 - One dual-handle **comfort range** slider: heat below the low handle, cool above the high handle
 - **More settings** (collapsed by default): how far past the limit to keep heating or cooling, optional fan-only start time, optional off time
@@ -41,9 +42,13 @@ The first time you open the card for a room, choose the fan speed / preset / swi
 
 `custom:room-hvac-card` (**HA Climate Control (manual helpers)** in the picker – the control panel on its own) is also registered for rooms whose helpers you made by hand; it takes `climate`, `prefix` (helper prefix, e.g. `guest_hvac`), optional `temperature`, `name`, `expanded` and an `entities` map to override individual helper ids.
 
+### Rooms set up before v0.2.0
+
+Rooms set up with an earlier version have no timer yet. The card shows **Add timer to this room** (administrators only). It rewrites the room's automation – keeping the fan speed, preset, swing and temperature source it already uses – and creates `timer.<room>_hvac_override`. Rooms that use the older *Room HVAC* blueprint are moved to the card's own automation in the same step.
+
 ## How it works
 
-The settings live in Home Assistant helpers, so they survive restarts and can be used in other automations. The generated automation triggers on the temperature, any setting change, and the two schedule times. Auto control starts **off** after setup.
+The settings live in Home Assistant helpers, so they survive restarts and can be used in other automations. The generated automation triggers on the temperature, any setting change, the two schedule times, and the timer ending or being cancelled. It does nothing while the timer runs. Auto control starts **off** after setup.
 
 ## Licence
 

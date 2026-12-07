@@ -1,5 +1,5 @@
 /*!
- * HA Climate Control  v0.1.0
+ * HA Climate Control  v0.2.0
  * https://github.com/steveharsant/HA-Climate-Control
  *
  * Registers two Lovelace cards:
@@ -91,8 +91,31 @@
     '.exp.open ha-icon{transform:rotate(180deg)}',
     '.more[hidden]{display:none}',
     'input[type=time]{font:inherit;color:var(--primary-text-color);background:var(--card-background-color);',
-    'border:1px solid var(--divider-color);border-radius:8px;padding:6px 8px;color-scheme:dark light;flex:none}'
+    'border:1px solid var(--divider-color);border-radius:8px;padding:6px 8px;color-scheme:dark light;flex:none}',
+    '.tmr{margin:0 0 8px}',
+    '.tmr[hidden]{display:none}',
+    '.tmr .row{flex-wrap:wrap}',
+    '.chips{display:flex;flex-wrap:wrap;gap:6px;width:100%}',
+    '.chip{flex:1 0 auto;min-width:44px;padding:7px 10px;border:0;border-radius:16px;font:inherit;font-size:13px;cursor:pointer;',
+    'background:var(--card-background-color);color:var(--primary-text-color)}',
+    '.chip.on{background:var(--primary-color);color:var(--text-primary-color,#fff)}',
+    '.chip.x{flex:none;color:var(--error-color,#f44)}'
   ].join('');
+
+  // Timer lengths offered on the card: [label, seconds]
+  var TIMERS = [['15m', 900], ['30m', 1800], ['1h', 3600], ['2h', 7200], ['3h', 10800], ['5h', 18000]];
+  function hms(sec) {
+    var h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), x = sec % 60;
+    return [h, m, x].map(function (n) { return (n < 10 ? '0' : '') + n; }).join(':');
+  }
+  function secs(d) {
+    var p = String(d || '').split(':').map(Number);
+    return p.length === 3 && p.every(function (n) { return !isNaN(n); }) ? p[0] * 3600 + p[1] * 60 + p[2] : 0;
+  }
+  function left(sec) {
+    var m = Math.max(1, Math.ceil(sec / 60));
+    return m < 60 ? m + ' min left' : Math.floor(m / 60) + ' h ' + (m % 60 ? (m % 60) + ' min ' : '') + 'left';
+  }
 
   var MODES = [['off', 'mdi:power', 'Off'], ['heat', 'mdi:fire', 'Heat'], ['cool', 'mdi:snowflake', 'Cool'], ['fan_only', 'mdi:fan', 'Fan']];
 
@@ -120,7 +143,8 @@
         fanT: 'input_datetime.' + p + '_fan_only_start_time',
         offOn: 'input_boolean.' + p + '_off_enabled',
         offT: 'input_datetime.' + p + '_off_time',
-        st: 'input_select.' + p + '_auto_state'
+        st: 'input_select.' + p + '_auto_state',
+        timer: 'timer.' + p + '_override'
       }, c.entities || {});
       try {
         var sv = localStorage.getItem('room-hvac-card:' + c.climate);
@@ -139,6 +163,13 @@
       this._key = key;
       this._render();
     }
+
+    connectedCallback() {
+      var self = this;
+      // Refresh the time left on the timer
+      this._tick = setInterval(function () { if (self._timerActive) self._render(); }, 20000);
+    }
+    disconnectedCallback() { clearInterval(this._tick); }
 
     getCardSize() { return 10; }
     getGridOptions() { return { columns: 12, min_columns: 6, rows: 'auto' }; }
@@ -189,6 +220,40 @@
         r.modes[m[0]] = b;
       });
       card.appendChild(modes);
+
+      // timer: a manual override that hands control back to the automation when it ends
+      r.tmr = el('div', 'tmr');
+      var trow = el('div', 'row');
+      var tl = el('div', 'lbl');
+      tl.appendChild(el('b', null, 'Timer'));
+      r.tmrSub = el('span');
+      tl.appendChild(r.tmrSub);
+      trow.appendChild(tl);
+      r.chips = el('div', 'chips');
+      r.chip = {};
+      TIMERS.forEach(function (t) {
+        var b = el('button', 'chip', t[0]);
+        b.addEventListener('click', function () { self._call('timer', 'start', { entity_id: e.timer, duration: hms(t[1]) }); });
+        r.chips.appendChild(b);
+        r.chip[t[1]] = b;
+      });
+      r.chipX = el('button', 'chip x', 'Cancel');
+      r.chipX.addEventListener('click', function () { self._call('timer', 'cancel', { entity_id: e.timer }); });
+      r.chips.appendChild(r.chipX);
+      r.addTimer = el('button', 'chip', 'Add timer to this room');
+      r.addTimer.addEventListener('click', function () {
+        if (!self._upgrade) return;
+        r.addTimer.disabled = true;
+        r.tmrSub.textContent = 'Adding the timer…';
+        self._upgrade().catch(function (err) {
+          r.addTimer.disabled = false;
+          r.tmrSub.textContent = 'Could not add the timer: ' + (err && (err.message || err.code) || err);
+        });
+      });
+      r.chips.appendChild(r.addTimer);
+      trow.appendChild(r.chips);
+      r.tmr.appendChild(trow);
+      card.appendChild(r.tmr);
 
       // auto control
       var auto = el('div', 'row');
@@ -395,7 +460,7 @@
       var h = this._hass, r = this._r, e = this._e, c = this._c;
       if (!h || !r) return;
       var S = function (id) { return h.states[id]; };
-      var ids = [c.climate].concat(Object.keys(e).map(function (k) { return e[k]; }));
+      var ids = [c.climate].concat(Object.keys(e).filter(function (k) { return k !== 'timer'; }).map(function (k) { return e[k]; }));
       var missing = ids.filter(function (i) { return !S(i); });
       r.err.hidden = !missing.length;
       if (missing.length) { r.err.textContent = 'Missing entities: ' + missing.join(', '); return; }
@@ -412,12 +477,21 @@
       var en = S(e.enabled).state === 'on';
       var stv = S(e.st).state;
       var fanOn = S(e.fan).state === 'on', offOn = S(e.offOn).state === 'on';
+      var tm = S(e.timer);
+      var tOn = !!tm && tm.state === 'active';
+      var tLeft = 0;
+      if (tOn) {
+        tLeft = tm.attributes.finishes_at ? (Date.parse(tm.attributes.finishes_at) - Date.now()) / 1000 : secs(tm.attributes.remaining);
+        tLeft = Math.max(0, tLeft);
+      }
+      this._timerActive = tOn;
 
       // header
       r.name.textContent = c.name || cl.attributes.friendly_name || 'Room';
       r.cur.innerHTML = cur == null ? '—' : fmt(cur) + '<small>°C</small>';
       var text, cls = cl.state;
-      if (stv === 'cooling') { text = 'Cooling to ' + fmt(vals.max - off) + '°'; cls = 'cooling'; }
+      if (tOn) { text = (cl.state === 'off' ? 'Off' : cap(cl.state)) + ' · timer, ' + left(tLeft); cls = cl.state; }
+      else if (stv === 'cooling') { text = 'Cooling to ' + fmt(vals.max - off) + '°'; cls = 'cooling'; }
       else if (stv === 'heating') { text = 'Heating to ' + fmt(vals.min + off) + '°'; cls = 'heating'; }
       else if (cl.state === 'fan_only') { text = 'Fan only'; }
       else if (cl.state === 'off') { text = en ? 'Off · watching the room' : 'Off'; cls = ''; }
@@ -437,7 +511,20 @@
       // auto
       r.autoSw.classList.toggle('on', en);
       r.autoSw.setAttribute('aria-checked', String(en));
-      r.autoSub.textContent = en ? 'Keeps the room between ' + fmt(vals.min) + '° and ' + fmt(vals.max) + '°' : 'Manual control only';
+      r.autoSub.textContent = en ? (tOn ? 'Paused until the timer ends' : 'Keeps the room between ' + fmt(vals.min) + '° and ' + fmt(vals.max) + '°') : 'Manual control only';
+
+      // timer: shown while the A/C is on or a timer is running
+      r.tmr.hidden = tm ? !(tOn || (cl.state !== 'off' && cl.state !== 'unavailable')) : !this._upgrade;
+      r.addTimer.hidden = !!tm;
+      r.chipX.hidden = !tOn;
+      var dur = tOn ? secs(tm.attributes.duration) : 0;
+      TIMERS.forEach(function (t) {
+        r.chip[t[1]].hidden = !tm;
+        r.chip[t[1]].classList.toggle('on', tOn && dur === t[1]);
+      });
+      if (!tm) { if (!r.addTimer.disabled) r.tmrSub.textContent = 'This room was set up before timers existed'; }
+      else if (tOn) r.tmrSub.textContent = left(tLeft) + (en ? ' · then Auto control takes over' : ' · then the A/C switches off');
+      else r.tmrSub.textContent = en ? 'Pause Auto control for a while' : 'Switch the A/C off after a while';
       r.body.hidden = !en; // comfort range + extra settings only show while Auto control is on
       r.more.hidden = !this._open;
       r.exp.classList.toggle('open', this._open);
@@ -502,10 +589,14 @@
     { k: 'fanT', d: 'input_datetime', n: 'fan only start time', s: 'fan_only_start_time' },
     { k: 'offOn', d: 'input_boolean', n: 'off enabled', s: 'off_enabled' },
     { k: 'offT', d: 'input_datetime', n: 'off time', s: 'off_time' },
-    { k: 'st', d: 'input_select', n: 'auto state', s: 'auto_state' }
+    { k: 'st', d: 'input_select', n: 'auto state', s: 'auto_state' },
+    // Added in v0.2.0; rooms set up before then work without it until upgraded from the card
+    { k: 'timer', d: 'timer', n: 'override', s: 'override', optional: true }
   ];
+  var REQUIRED = SPEC.filter(function (s) { return !s.optional; });
   var ICONS = { enabled: 'mdi:thermostat-auto', max: 'mdi:thermometer-high', min: 'mdi:thermometer-low', off: 'mdi:swap-vertical',
-    fan: 'mdi:fan-clock', fanT: 'mdi:clock-start', offOn: 'mdi:power-sleep', offT: 'mdi:clock-end', st: 'mdi:state-machine' };
+    fan: 'mdi:fan-clock', fanT: 'mdi:clock-start', offOn: 'mdi:power-sleep', offT: 'mdi:clock-end', st: 'mdi:state-machine',
+    timer: 'mdi:timer-outline' };
 
   function el(tag, cls, html) {
     var e = document.createElement(tag);
@@ -571,6 +662,13 @@
       { condition: 'time', after: H.fanT, before: H.offT }] };
     var startBase = [{ condition: 'state', entity_id: H.enabled, state: 'on' }, { condition: 'state', entity_id: H.st, state: 'idle' }, windowOk];
     var tmpl = function (t) { return { condition: 'template', value_template: t }; };
+    // Not already running in this mode, unless the timer just ended: then take over whatever was set by hand
+    var notIn = function (m) {
+      return { condition: 'or', conditions: [
+        { condition: 'not', conditions: [{ condition: 'state', entity_id: C, state: m }] },
+        { condition: 'trigger', id: 'timer_done' }] };
+    };
+    var idle = { action: 'input_select.select_option', target: { entity_id: H.st }, data: { option: 'idle' } };
     var choose = [
       { alias: 'Off time: switch off', conditions: [{ condition: 'trigger', id: 'off_time' }, { condition: 'state', entity_id: H.enabled, state: 'on' }, { condition: 'state', entity_id: H.offOn, state: 'on' }],
         sequence: [{ action: 'climate.turn_off', target: { entity_id: C } }, { action: 'input_select.select_option', target: { entity_id: H.st }, data: { option: 'idle' } }] }
@@ -582,10 +680,10 @@
       choose.push({ alias: 'Stop heating at target', conditions: [{ condition: 'state', entity_id: H.st, state: 'heating' }, tmpl('{{ temp is number and temp >= t_min + t_off }}')], sequence: finish('heat') });
     }
     if (o.hasCool) {
-      choose.push({ alias: 'Start cooling above max', conditions: startBase.concat([{ condition: 'not', conditions: [{ condition: 'state', entity_id: C, state: 'cool' }] }, tmpl('{{ temp is number and t_min < t_max and temp > t_max }}')]), sequence: run('cool', clip('t_max - t_off'), 'cooling') });
+      choose.push({ alias: 'Start cooling above max', conditions: startBase.concat([notIn('cool'), tmpl('{{ temp is number and t_min < t_max and temp > t_max }}')]), sequence: run('cool', clip('t_max - t_off'), 'cooling') });
     }
     if (o.hasHeat) {
-      choose.push({ alias: 'Start heating below min', conditions: startBase.concat([{ condition: 'not', conditions: [{ condition: 'state', entity_id: C, state: 'heat' }] }, tmpl('{{ temp is number and t_min < t_max and temp < t_min }}')]), sequence: run('heat', clip('t_min + t_off'), 'heating') });
+      choose.push({ alias: 'Start heating below min', conditions: startBase.concat([notIn('heat'), tmpl('{{ temp is number and t_min < t_max and temp < t_min }}')]), sequence: run('heat', clip('t_min + t_off'), 'heating') });
     }
     if (o.hasFan) {
       choose.push({ alias: 'Fan-only start at chosen time', conditions: [{ condition: 'trigger', id: 'fan_start' }, { condition: 'state', entity_id: H.enabled, state: 'on' }, { condition: 'state', entity_id: H.fan, state: 'on' }, { condition: 'state', entity_id: C, state: 'off' }], sequence: fanOnly });
@@ -594,20 +692,27 @@
     var tempTpl = o.sensor ? "{{ states('" + o.sensor + "') | float(none) }}" : "{{ state_attr('" + C + "','current_temperature') | float(none) }}";
     return {
       alias: o.title + ' HVAC – thermostat control',
-      description: 'Created by smart-room-hvac-card. Cools above ' + H.max + ', heats below ' + H.min + ', keeps going ' + H.off + '° past the limit before stopping. Optional fan-only start at ' + H.fanT + ' and off time ' + H.offT + '. Master switch: ' + H.enabled + '.',
+      description: 'Created by smart-room-hvac-card v0.2.0. Cools above ' + H.max + ', heats below ' + H.min + ', keeps going ' + H.off + '° past the limit before stopping. Optional fan-only start at ' + H.fanT + ' and off time ' + H.offT + '. Master switch: ' + H.enabled + '. Does nothing while ' + H.timer + ' runs; when it ends, takes over or switches the A/C off.',
       mode: 'queued', max: 5, max_exceeded: 'silent',
       triggers: [
         tempTrig,
         { trigger: 'state', entity_id: [H.enabled, H.max, H.min, H.off, H.offOn], id: 'settings' },
         { trigger: 'time', at: H.fanT, id: 'fan_start' },
-        { trigger: 'time', at: H.offT, id: 'off_time' }],
+        { trigger: 'time', at: H.offT, id: 'off_time' },
+        { trigger: 'event', event_type: 'timer.finished', event_data: { entity_id: H.timer }, id: 'timer_done' },
+        { trigger: 'event', event_type: 'timer.cancelled', event_data: { entity_id: H.timer }, id: 'timer_done' }],
       variables: {
         temp: tempTpl,
         t_max: "{{ states('" + H.max + "') | float(none) }}",
         t_min: "{{ states('" + H.min + "') | float(none) }}",
         t_off: "{{ states('" + H.off + "') | float(none) }}" },
-      conditions: [tmpl("{{ (temp is number and t_max is number and t_min is number and t_off is number) or trigger.id in ['fan_start','off_time'] }}")],
-      actions: [{ choose: choose }]
+      conditions: [
+        { condition: 'not', conditions: [{ condition: 'state', entity_id: H.timer, state: 'active' }] },
+        tmpl("{{ (temp is number and t_max is number and t_min is number and t_off is number) or trigger.id in ['fan_start','off_time','timer_done'] }}")],
+      actions: [
+        { if: [{ condition: 'trigger', id: 'timer_done' }], then: [idle] },
+        { choose: choose,
+          default: [{ if: [{ condition: 'trigger', id: 'timer_done' }], then: offAct.concat([idle]) }] }]
     };
   }
 
@@ -649,7 +754,7 @@
 
     _status() {
       var h = this._hass, ids = this._ids();
-      var missing = SPEC.filter(function (s) { return !h.states[ids[s.k]]; });
+      var missing = REQUIRED.filter(function (s) { return !h.states[ids[s.k]]; });
       var autoEnt = Object.keys(h.states).filter(function (k) { return k.indexOf('automation.') === 0 && h.states[k].attributes.id === this._autoId; }, this)[0];
       return { missing: missing, hasAuto: !!autoEnt, ready: !missing.length && !!autoEnt };
     }
@@ -688,7 +793,87 @@
         root.appendChild(inner);
         this._inner = inner;
       }
-      if (this._inner) this._inner.hass = this._hass;
+      if (this._inner) {
+        var self = this, admin = this._hass.user && this._hass.user.is_admin;
+        this._inner._upgrade = admin && !this._hass.states[this._ids().timer] ? function () { return self._addTimer(); } : null;
+        this._inner.hass = this._hass;
+      }
+    }
+
+    // Upgrade a room set up before v0.2.0: rewrite its automation (keeping the fan, preset and swing
+    // it was set up with) and then create the timer helper.
+    async _addTimer() {
+      var h = this._hass, cl = h.states[this._c.climate], ids = this._ids();
+      var old = await h.callApi('GET', 'config/automation/config/' + this._autoId);
+      var pick = function (action, key) {
+        var found = '';
+        (function walk(n) {
+          if (found || !n || typeof n !== 'object') return;
+          if (n.action === action && n.data && n.data[key]) { found = n.data[key]; return; }
+          Object.keys(n).forEach(function (k) { walk(n[k]); });
+        })(old);
+        return found;
+      };
+      var caps = this._caps(cl);
+      // Keep the room title the automation was created with (the card name may have changed since)
+      var title = String(old.alias || '').replace(/ HVAC – thermostat control$/, '') || this._title;
+      // Keep the choices the room runs with now. Early rooms use the "Room HVAC" blueprint.
+      var bp = old.use_blueprint && old.use_blueprint.input;
+      var chosen;
+      if (bp) {
+        chosen = { fan: bp.fan_speed || '', preset: bp.preset || '', swing: bp.swing || '', sensor: bp.temp_sensor || '' };
+      } else {
+        var tt = (old.triggers || old.trigger || []).filter(function (t) { return t.id === 'temp'; })[0];
+        chosen = {
+          fan: pick('climate.set_fan_mode', 'fan_mode'), preset: pick('climate.set_preset_mode', 'preset_mode'),
+          swing: pick('climate.set_swing_mode', 'swing_mode'),
+          sensor: tt && tt.entity_id && !tt.attribute ? String(tt.entity_id) : ''
+        };
+      }
+      await this._saveAutomation({
+        prefix: this._prefix, climate: this._c.climate, sensor: chosen.sensor, title: title,
+        fan: chosen.fan, preset: chosen.preset, swing: chosen.swing,
+        hasHeat: caps.hasHeat, hasCool: caps.hasCool, hasFan: caps.hasFan
+      });
+      await this._createHelper(SPEC.filter(function (s) { return s.k === 'timer'; })[0], title);
+      if (!(await this._waitFor([ids.timer]))) throw new Error('The timer was created but did not appear in time.');
+    }
+
+    async _saveAutomation(o) {
+      var h = this._hass, cfg = buildAutomation(o);
+      var v = await h.callWS({ type: 'validate_config', triggers: cfg.triggers, conditions: cfg.conditions, actions: cfg.actions });
+      ['triggers', 'conditions', 'actions'].forEach(function (p) { if (v[p] && !v[p].valid) throw new Error('Automation ' + p + ' invalid: ' + v[p].error); });
+      await h.callApi('POST', 'config/automation/config/' + this._autoId, cfg);
+      await h.callService('automation', 'reload');
+    }
+
+    async _createHelper(s, title) {
+      var h = this._hass, want = this._ids()[s.k];
+      // HA derives the entity id from the name, so create with the slug-based name and rename afterwards
+      var idName = this._slug.split('_').map(cap).join(' ') + ' HVAC ' + s.n;
+      var name = (title || this._title) + ' HVAC ' + s.n;
+      var payload = { type: s.d + '/create', name: idName, icon: ICONS[s.k] };
+      if (s.d === 'input_number') {
+        var cl = h.states[this._c.climate];
+        var cmin = parseFloat(cl.attributes.min_temp), cmax = parseFloat(cl.attributes.max_temp);
+        payload.min = s.k === 'off' ? 0.5 : (isNaN(cmin) ? 16 : cmin);
+        payload.max = s.k === 'off' ? 6 : (isNaN(cmax) ? 30 : cmax);
+        payload.step = s.k === 'off' ? 0.5 : (parseFloat(cl.attributes.target_temp_step) || 0.5);
+        payload.mode = 'slider';
+        payload.unit_of_measurement = '°C';
+      }
+      if (s.d === 'input_datetime') { payload.has_time = true; payload.has_date = false; }
+      if (s.d === 'input_select') payload.options = ['idle', 'cooling', 'heating'];
+      if (s.d === 'timer') { payload.duration = '00:30:00'; payload.restore = true; }
+      var r = await h.callWS(payload);
+      var got = s.d + '.' + r.id;
+      if (got !== want) {
+        var del = { type: s.d + '/delete' };
+        del[s.d + '_id'] = r.id;
+        await h.callWS(del);
+        throw new Error('Home Assistant created ' + got + ' instead of ' + want + ', so it was removed. An entity with that id may already be registered – check Settings → Entities.');
+      }
+      if (name !== idName) await h.callWS({ type: 'config/entity_registry/update', entity_id: got, name: name });
     }
 
     _caps(cl) {
@@ -724,7 +909,7 @@
       var card = el('ha-card');
       root.appendChild(card);
       card.appendChild(el('div', 'name', this._title));
-      card.appendChild(el('div', 'sub', st.missing.length === SPEC.length && !st.hasAuto ? 'Not set up yet' : 'Setup incomplete'));
+      card.appendChild(el('div', 'sub', st.missing.length === REQUIRED.length && !st.hasAuto ? 'Not set up yet' : 'Setup incomplete'));
       var chips = el('div', 'caps');
       [['Heat', caps.hasHeat], ['Cool', caps.hasCool], ['Fan only', caps.hasFan]].forEach(function (x) {
         chips.appendChild(el('span', 'chip' + (x[1] ? '' : ' no'), x[0]));
@@ -748,7 +933,7 @@
       if (cl.attributes.fan_modes) field('Fan speed', 'fan', cl.attributes.fan_modes);
       if (cl.attributes.preset_modes) field('Preset', 'preset', cl.attributes.preset_modes);
       if (cl.attributes.swing_modes) field('Swing', 'swing', cl.attributes.swing_modes);
-      this._go = el('button', 'go', this._busy ? 'Setting up…' : (st.missing.length === SPEC.length && !st.hasAuto ? 'Set up this room' : 'Finish setup'));
+      this._go = el('button', 'go', this._busy ? 'Setting up…' : (st.missing.length === REQUIRED.length && !st.hasAuto ? 'Set up this room' : 'Finish setup'));
       this._go.disabled = this._busy || !this._hass.user || !this._hass.user.is_admin;
       this._go.addEventListener('click', function () { self._setup(); });
       card.appendChild(this._go);
@@ -784,7 +969,6 @@
       var cmin = parseFloat(cl.attributes.min_temp), cmax = parseFloat(cl.attributes.max_temp);
       if (isNaN(cmin)) cmin = 16;
       if (isNaN(cmax)) cmax = 30;
-      var step = parseFloat(cl.attributes.target_temp_step) || 0.5;
       var ids = this._ids();
       var created = [];
       try {
@@ -793,28 +977,7 @@
         for (var i = 0; i < SPEC.length; i++) {
           var s = SPEC[i];
           if (h.states[ids[s.k]]) continue;
-          // HA derives the entity id from the name, so create with the slug-based name and rename afterwards
-          var idName = this._slug.split('_').map(cap).join(' ') + ' HVAC ' + s.n;
-          var name = this._title + ' HVAC ' + s.n;
-          var payload = { type: s.d + '/create', name: idName, icon: ICONS[s.k] };
-          if (s.d === 'input_number') {
-            payload.min = s.k === 'off' ? 0.5 : cmin;
-            payload.max = s.k === 'off' ? 6 : cmax;
-            payload.step = s.k === 'off' ? 0.5 : step;
-            payload.mode = 'slider';
-            payload.unit_of_measurement = '°C';
-          }
-          if (s.d === 'input_datetime') { payload.has_time = true; payload.has_date = false; }
-          if (s.d === 'input_select') payload.options = ['idle', 'cooling', 'heating'];
-          var r = await h.callWS(payload);
-          var got = s.d + '.' + r.id;
-          if (got !== ids[s.k]) {
-            var del = { type: s.d + '/delete' };
-            del[s.d + '_id'] = r.id;
-            await h.callWS(del);
-            throw new Error('Home Assistant created ' + got + ' instead of ' + ids[s.k] + ', so it was removed. An entity with that id may already be registered – check Settings → Entities.');
-          }
-          if (name !== idName) await h.callWS({ type: 'config/entity_registry/update', entity_id: got, name: name });
+          await this._createHelper(s);
           created.push(s.k);
         }
         if (!(await this._waitFor(SPEC.map(function (x) { return ids[x.k]; })))) throw new Error('Helpers were created but did not appear in time.');
@@ -829,15 +992,11 @@
         }
         this._say('Creating automation…');
         var caps = this._caps(cl);
-        var cfg = buildAutomation({
+        await this._saveAutomation({
           prefix: this._prefix, climate: this._c.climate, sensor: this._c.temperature || '', title: this._title,
           fan: this._sel.fan, preset: this._sel.preset, swing: this._sel.swing,
           hasHeat: caps.hasHeat, hasCool: caps.hasCool, hasFan: caps.hasFan
         });
-        var v = await h.callWS({ type: 'validate_config', triggers: cfg.triggers, conditions: cfg.conditions, actions: cfg.actions });
-        ['triggers', 'conditions', 'actions'].forEach(function (p) { if (v[p] && !v[p].valid) throw new Error('Automation ' + p + ' invalid: ' + v[p].error); });
-        await h.callApi('POST', 'config/automation/config/' + this._autoId, cfg);
-        await h.callService('automation', 'reload');
         for (var n = 0; n < 40 && !this._status().hasAuto; n++) await sleep(250);
         this._msg = '';
         this._busy = false;
